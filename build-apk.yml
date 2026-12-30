@@ -1,0 +1,191 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app
+        run: |
+          mkdir -p assets src obj
+          cat > assets/index.html <<'HTML'
+          <!doctype html>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          *{box-sizing:border-box}
+          html,body{height:100%;margin:0}
+          body{display:flex;flex-direction:column;background:#eef3f2;color:#14232b;font:16px/1.5 sans-serif}
+          header,footer{display:flex;gap:6px;padding:8px;background:#fff;align-items:center}
+          header b{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+          button,select,input,textarea{font:inherit;color:inherit;background:#fff;border:1px solid #b9cfcc;border-radius:8px;padding:8px}
+          .go{background:#0f6e6e;color:#fff}
+          main{flex:1;overflow:auto;padding:12px}
+          .m{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:12px}
+          .user{background:#d3e8e4;padding:10px 12px;border-radius:14px;margin-left:15%}
+          textarea{flex:1;min-width:0;resize:none}
+          dialog{width:92%;border:0;border-radius:12px}
+          dialog>*{display:block;width:100%;margin:8px 0}
+          .row{display:flex;gap:6px}
+          .row button:first-child{flex:1;text-align:left}
+          </style>
+          <header><button onclick="showChats()">Chats</button><b id="title"></b><button onclick="fresh()">New</button><button onclick="settings.showModal()">Settings</button></header>
+          <main id="log"></main>
+          <div id="chips" style="padding:0 12px"></div>
+          <footer><button onclick="file.click()">Attach</button><textarea id="box" rows="2" placeholder="Message"></textarea><button class="go" id="send">Send</button></footer>
+          <input type="file" id="file" hidden>
+          <dialog id="list"></dialog>
+          <dialog id="settings">
+            <label>Claude API key<input id="key" type="password" style="width:100%"></label>
+            <label>Model<select id="model" style="width:100%">
+              <option value="claude-opus-5-6">Opus 5.6</option>
+              <option value="claude-fable-5-2">Fable 5.2 (Mythos tier)</option>
+              <option value="claude-sonnet-5-6">Sonnet 5.6 (cheaper)</option>
+              <option value="claude-haiku-5-5">Haiku 5.5 (cheapest)</option>
+            </select></label>
+            <label><input id="web" type="checkbox"> Web search</label>
+            <button class="go" onclick="savePrefs()">Save</button>
+          </dialog>
+          <script>
+          let chats=[],cur,files=[],busy=false;
+          const db=new Promise(ok=>{const q=indexedDB.open('ai',1);q.onupgradeneeded=()=>q.result.createObjectStore('s');q.onsuccess=()=>ok(q.result)});
+          const store=async mode=>(await db).transaction('s',mode).objectStore('s');
+          const save=async()=>(await store('readwrite')).put(chats,'chats');
+          key.value=localStorage.apiKey||'';
+          model.value=localStorage.model||'claude-opus-5-6';
+          web.checked=!!localStorage.web;
+          function savePrefs(){localStorage.apiKey=key.value.trim();localStorage.model=model.value;localStorage.web=web.checked?'1':'';settings.close()}
+          function el(tag,text,cls){const e=document.createElement(tag);e.textContent=text;e.className=cls||'';return e}
+          function fresh(){if(busy)return;if(!cur||cur.msgs.length){cur={name:'New chat',msgs:[]};chats.unshift(cur)}files=[];draw()}
+          function draw(){
+            title.textContent=cur.name;
+            log.replaceChildren(...cur.msgs.map(m=>el('div',m.show,'m '+m.role)));
+            chips.textContent=files.map(f=>f.name).join(', ');
+            log.scrollTop=log.scrollHeight;
+          }
+          function showChats(){
+            if(busy)return;
+            const close=el('button','Close');close.onclick=()=>list.close();
+            list.replaceChildren(...chats.map(c=>{
+              const row=el('div','','row'),open=el('button',c.name),del=el('button','Delete');
+              open.onclick=()=>{cur=c;files=[];list.close();draw()};
+              del.onclick=()=>{if(!confirm('Delete this chat?'))return;chats=chats.filter(x=>x!==c);if(cur===c){cur=null;fresh()}save();list.close();showChats()};
+              row.append(open,del);return row}),close);
+            list.showModal();
+          }
+          const b64=f=>new Promise(ok=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.readAsDataURL(f)});
+          async function shrink(f){const i=await createImageBitmap(f),s=Math.min(1,1568/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*s;c.height=i.height*s;c.getContext('2d').drawImage(i,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.85).split(',')[1]}
+          file.onchange=async()=>{
+            const f=file.files[0];file.value='';if(!f)return;
+            let block;
+            try{
+              if(f.type.startsWith('image/'))block={type:'image',source:{type:'base64',media_type:'image/jpeg',data:await shrink(f)}};
+              else if(f.type==='application/pdf'||/\.pdf$/i.test(f.name))block={type:'document',source:{type:'base64',media_type:'application/pdf',data:await b64(f)}};
+              else{const t=await f.text();if(t.includes('\0'))throw 0;block={type:'text',text:'File '+f.name+':\n'+t}}
+            }catch(e){return alert('That file type is not supported. Try a photo, PDF or text file.')}
+            files.push({name:f.name,block});draw();
+          };
+          send.onclick=async()=>{
+            const text=box.value.trim();
+            if(busy||(!text&&!files.length))return;
+            if(!localStorage.apiKey)return settings.showModal();
+            busy=true;
+            const chat=cur,sent=files;
+            const mine={role:'user',show:[text,...sent.map(f=>'📎 '+f.name)].filter(Boolean).join('\n'),content:sent.map(f=>f.block).concat(text?[{type:'text',text}]:[])};
+            const reply={role:'assistant',show:'…',content:''};
+            chat.msgs.push(mine,reply);
+            if(chat.msgs.length===2)chat.name=mine.show.slice(0,30);
+            files=[];box.value='';draw();
+            const out=log.lastChild;
+            try{
+              const body={model:model.value,max_tokens:16000,stream:true,messages:chat.msgs.slice(0,-1).map(m=>({role:m.role,content:m.content}))};
+              if(localStorage.web)body.tools=[{type:'web_search_20250305',name:'web_search',max_uses:3}];
+              const res=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':localStorage.apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify(body)});
+              if(!res.ok)throw new Error((await res.json()).error.message);
+              const rd=res.body.getReader(),dec=new TextDecoder();
+              let buf='';
+              for(;;){
+                const{value,done}=await rd.read();if(done)break;
+                buf+=dec.decode(value,{stream:true});
+                const lines=buf.split('\n');buf=lines.pop();
+                for(const l of lines){
+                  if(!l.startsWith('data:'))continue;
+                  const e=JSON.parse(l.slice(5));
+                  if(e.type==='error')throw new Error(e.error.message);
+                  if(e.delta&&e.delta.type==='text_delta'){reply.content+=e.delta.text;out.textContent=reply.show=reply.content;log.scrollTop=log.scrollHeight}
+                }
+              }
+              if(!reply.content)throw new Error('No reply. Try again.');
+            }catch(err){chat.msgs.splice(-2);files=sent;box.value=text;alert(err.message)}
+            busy=false;draw();save();
+          };
+          (async()=>{const q=(await store('readonly')).get('chats');q.onsuccess=()=>{chats=(q.result||[]).filter(c=>c.msgs.length);fresh()}})();
+          </script>
+          HTML
+          cat > src/Main.java <<'JAVA'
+          package my.ai;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+
+          public class Main extends Activity {
+            ValueCallback<Uri[]> pick;
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (pick != null) pick.onReceiveValue(null);
+                  pick = cb;
+                  startActivityForResult(p.createIntent(), 1);
+                  return true;
+                }
+              });
+              setContentView(w);
+              try {
+                String html = new java.util.Scanner(getAssets().open("index.html"), "UTF-8").useDelimiter("\\A").next();
+                w.loadDataWithBaseURL("https://myai.local/", html, "text/html", "utf-8", null);
+              } catch (Exception e) { throw new RuntimeException(e); }
+            }
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (pick == null) return;
+              pick.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+              pick = null;
+            }
+          }
+          JAVA
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="my.ai" android:versionCode="1" android:versionName="1.0">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="My AI" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+              <activity android:name=".Main" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+      - name: Build and sign
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          JAR=$(ls $ANDROID_HOME/platforms/*/android.jar | sort -V | tail -1)
+          $BT/aapt2 link -o base.apk -I $JAR --manifest AndroidManifest.xml -A assets --min-sdk-version 26 --target-sdk-version 34
+          javac --release 8 -classpath $JAR -d obj src/Main.java
+          $BT/d8 --min-api 26 --lib $JAR --output . $(find obj -name '*.class')
+          zip -j base.apk classes.dex
+          $BT/zipalign -f 4 base.apk aligned.apk
+          # A new signing key is made each build: uninstall the old app before installing a rebuild.
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias a -keyalg RSA -keysize 2048 -validity 10000 -dname CN=MyAI
+          $BT/apksigner sign --ks k.jks --ks-pass pass:android --out MyAI.apk aligned.apk
+      - name: Publish the APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER" MyAI.apk --repo "$GITHUB_REPOSITORY" --title "My AI" --notes "Tap MyAI.apk to download."
